@@ -3,6 +3,7 @@
 """
 Host-Ship 自动续期 / 开机
 过盾：SeleniumBase UC + uc_gui_click_captcha（对齐 katabump-renew）
+填表：JS querySelectorAll（避免 find_elements 兼容问题）
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import subprocess
 import requests
 from seleniumbase import SB
 
+# ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
 PASSWORD = os.environ.get("PASSWORD", "").strip()
 SERVER_ID = os.environ.get("SERVER_ID", "749b2d00").strip()
@@ -26,6 +28,7 @@ SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}"
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
+# ---------- Turnstile JS ----------
 _EXPAND_JS = """
 (function() {
     var ts = document.querySelector('input[name="cf-turnstile-response"]');
@@ -63,7 +66,104 @@ _SOLVED_JS = """
 })()
 """
 
+_FIND_INPUTS_JS = """
+(function() {
+    const all = Array.from(document.querySelectorAll('input'));
+    const visible = all.filter(el => {
+        const t = (el.type || 'text').toLowerCase();
+        if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    });
+    return visible.map(el => ({
+        type: (el.type || '').toLowerCase(),
+        name: el.name || '',
+        placeholder: el.placeholder || '',
+        autocomplete: el.autocomplete || '',
+        id: el.id || ''
+    }));
+})()
+"""
 
+_FILL_JS = """
+(function(email, password) {
+    const all = Array.from(document.querySelectorAll('input'));
+    const visible = all.filter(el => {
+        const t = (el.type || 'text').toLowerCase();
+        if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    });
+
+    function setVal(el, val) {
+        const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value'
+        ).set;
+        el.focus();
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+    }
+
+    let emailEl = null;
+    let pwdEl = null;
+
+    for (const el of visible) {
+        const t = (el.type || '').toLowerCase();
+        const ph = (el.placeholder || '').toLowerCase();
+        const n = (el.name || '').toLowerCase();
+        const ac = (el.autocomplete || '').toLowerCase();
+        if (t === 'password') {
+            pwdEl = el;
+            continue;
+        }
+        if (
+            t === 'email' ||
+            ph.includes('email') ||
+            ph.includes('user') ||
+            n.includes('email') ||
+            n.includes('user') ||
+            ac.includes('email') ||
+            ac.includes('username')
+        ) {
+            emailEl = el;
+        }
+    }
+
+    if (!emailEl) {
+        for (const el of visible) {
+            const t = (el.type || 'text').toLowerCase();
+            if (t === 'text' || t === 'email' || t === '') {
+                emailEl = el;
+                break;
+            }
+        }
+    }
+
+    if (!emailEl || !pwdEl) {
+        return {
+            ok: false,
+            email: !!emailEl,
+            password: !!pwdEl,
+            inputs: visible.map(el => ({
+                type: el.type,
+                placeholder: el.placeholder,
+                name: el.name
+            }))
+        };
+    }
+
+    setVal(emailEl, email);
+    setVal(pwdEl, password);
+    return { ok: true, email: true, password: true };
+})()
+"""
+
+
+# ---------- Telegram ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -93,88 +193,68 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
         print(f"⚠️ TG 异常: {e}")
 
 
-def js_fill_by_el(sb, el, text: str) -> None:
-    """对已找到的 WebElement 用原生 setter 填值（兼容 React）"""
-    safe = text.replace("\\", "\\\\").replace("'", "\\'")
-    sb.execute_script(
-        """
-        const el = arguments[0];
-        const val = arguments[1];
-        const setter = Object.getOwnPropertyDescriptor(
-            window.HTMLInputElement.prototype, 'value'
-        ).set;
-        if (setter) setter.call(el, val);
-        else el.value = val;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
-        """,
-        el,
-        text,
-    )
-
-
-def find_login_inputs(sb):
-    """
-    返回 (email_el, password_el)。
-    不依赖 placeholder 大小写，直接扫所有 input。
-    """
-    # 先等密码框出现（最稳）
+# ---------- 填表 ----------
+def fill_login_form(sb, email: str, password: str) -> bool:
     try:
-        sb.wait_for_element("input[type='password']", timeout=20)
-    except Exception:
-        pass
-    time.sleep(1)
+        info = sb.execute_script(_FIND_INPUTS_JS)
+        print("📋 页面可见 input:")
+        for i, item in enumerate(info or []):
+            print(
+                f"  [{i}] type={item.get('type')!r} "
+                f"placeholder={item.get('placeholder')!r} "
+                f"name={item.get('name')!r}"
+            )
+    except Exception as e:
+        print(f"⚠️ 列举 input 失败: {e}")
 
-    inputs = sb.find_elements("input") or []
-    password_el = None
-    candidates = []
+    # 方式 1：纯 JS
+    try:
+        result = sb.execute_script(_FILL_JS, email, password)
+        print(f"📝 JS 填写结果: {result}")
+        if result and result.get("ok"):
+            return True
+    except Exception as e:
+        print(f"⚠️ JS 填写异常: {e}")
 
-    for el in inputs:
+    # 方式 2：SeleniumBase 选择器（截图 placeholder）
+    selectors_email = [
+        'input[placeholder="Username or Email"]',
+        'input[placeholder*="Username"]',
+        'input[placeholder*="Email"]',
+        'input[type="email"]',
+        'input[name="email"]',
+        'input[name="username"]',
+        'input[autocomplete="username"]',
+        'input[type="text"]',
+    ]
+    filled_email = False
+    for sel in selectors_email:
         try:
-            itype = (el.get_attribute("type") or "text").lower()
-            if itype in ("hidden", "submit", "button", "checkbox", "radio", "file"):
-                continue
-            if not el.is_displayed():
-                continue
-            if itype == "password":
-                password_el = el
-                continue
-            # text / email / 无 type
-            if itype in ("text", "email", "username", ""):
-                candidates.append(el)
-        except Exception:
-            continue
-
-    email_el = None
-    # 优先：type=email，或 placeholder/name 含 email/user
-    for el in candidates:
-        try:
-            itype = (el.get_attribute("type") or "").lower()
-            ph = (el.get_attribute("placeholder") or "").lower()
-            name = (el.get_attribute("name") or "").lower()
-            autocomplete = (el.get_attribute("autocomplete") or "").lower()
-            if (
-                itype == "email"
-                or "email" in ph
-                or "user" in ph
-                or "email" in name
-                or "user" in name
-                or "email" in autocomplete
-                or "username" in autocomplete
-            ):
-                email_el = el
+            if sb.is_element_present(sel):
+                sb.click(sel)
+                time.sleep(0.2)
+                sb.type(sel, email)
+                print(f"✅ SB type 邮箱: {sel}")
+                filled_email = True
                 break
-        except Exception:
-            continue
+        except Exception as e:
+            print(f"  skip {sel}: {e}")
 
-    # 否则：密码框前的第一个可见 text 输入
-    if email_el is None and candidates:
-        email_el = candidates[0]
+    filled_pwd = False
+    try:
+        if sb.is_element_present("input[type='password']"):
+            sb.click("input[type='password']")
+            time.sleep(0.2)
+            sb.type("input[type='password']", password)
+            print("✅ SB type 密码")
+            filled_pwd = True
+    except Exception as e:
+        print(f"⚠️ SB 填密码失败: {e}")
 
-    return email_el, password_el
+    return filled_email and filled_pwd
 
 
+# ---------- Turnstile ----------
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile...")
     time.sleep(2)
@@ -221,7 +301,11 @@ def handle_turnstile(sb) -> bool:
                         stderr=subprocess.DEVNULL,
                     )
                     time.sleep(0.15)
-                    subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+                    subprocess.run(
+                        ["xdotool", "click", "1"],
+                        timeout=2,
+                        stderr=subprocess.DEVNULL,
+                    )
             except Exception as e2:
                 print(f"  兜底失败: {e2}")
 
@@ -236,12 +320,12 @@ def handle_turnstile(sb) -> bool:
     return False
 
 
+# ---------- 登录 ----------
 def login(sb) -> bool:
     print(f"🌐 打开登录页: {BASE_URL}")
     sb.uc_open_with_reconnect(BASE_URL, reconnect_time=6)
     time.sleep(4)
 
-    # 等密码框（比“页面含 email 文案”更可靠）
     print("⏳ 等待登录表单...")
     form_ok = False
     for i in range(25):
@@ -253,8 +337,7 @@ def login(sb) -> bool:
         except Exception:
             pass
         src = (sb.get_page_source() or "").lower()
-        if "welcome back" in src or "complete the security check" in src:
-            # 文案在了，再等 1s 给 React 挂载
+        if "welcome back" in src or "username or email" in src:
             time.sleep(1)
             if sb.is_element_present("input[type='password']"):
                 form_ok = True
@@ -263,65 +346,31 @@ def login(sb) -> bool:
         time.sleep(1)
 
     if not form_ok:
-        print("⚠️ 未等到 password 输入框，仍尝试扫描...")
+        print("⚠️ 未等到 password，仍尝试填写...")
         sb.save_screenshot("login_wait_timeout.png")
 
-    email_el, password_el = find_login_inputs(sb)
-
-    if email_el is None:
-        print("❌ 找不到邮箱框，打印所有 input 便于调试：")
-        try:
-            for el in sb.find_elements("input") or []:
-                print(
-                    "  -",
-                    el.get_attribute("type"),
-                    el.get_attribute("name"),
-                    el.get_attribute("placeholder"),
-                    "displayed=",
-                    el.is_displayed(),
-                )
-        except Exception as e:
-            print("  dump 失败:", e)
+    if not fill_login_form(sb, EMAIL, PASSWORD):
+        print("❌ 无法填写邮箱/密码")
         sb.save_screenshot("login_no_email.png")
         return False
 
-    if password_el is None:
-        print("❌ 找不到密码框")
-        sb.save_screenshot("login_no_pwd.png")
-        return False
-
-    print("✅ 定位到邮箱/密码输入框")
-    try:
-        email_el.click()
-    except Exception:
-        pass
-    js_fill_by_el(sb, email_el, EMAIL)
-    print("✅ 已填邮箱")
-    time.sleep(0.6)
-
-    try:
-        password_el.click()
-    except Exception:
-        pass
-    js_fill_by_el(sb, password_el, PASSWORD)
-    print("✅ 已填密码")
+    print("✅ 邮箱/密码已填")
     time.sleep(2)
 
-    # Turnstile
     print("⏳ 等待 Turnstile...")
     ts_found = False
     for i in range(12):
         try:
             if sb.execute_script(_EXISTS_JS):
                 ts_found = True
-                print(f"✅ 检测到 Turnstile input（{i + 1}s）")
+                print(f"✅ 检测到 Turnstile（{i + 1}s）")
                 break
         except Exception:
             pass
         src = (sb.get_page_source() or "").lower()
-        if "verify you are human" in src or "cf-turnstile" in src:
+        if "verify you are human" in src:
             ts_found = True
-            print(f"✅ 页面出现 Turnstile 文案（{i + 1}s）")
+            print(f"✅ 出现 Verify you are human（{i + 1}s）")
             break
         time.sleep(1)
 
@@ -333,15 +382,9 @@ def login(sb) -> bool:
         print("ℹ️ 未检测到 Turnstile")
 
     time.sleep(1)
-
     print("🖱️ 提交登录...")
     clicked = False
-    for text in [
-        "Complete the security check",
-        "Sign in",
-        "Log in",
-        "Login",
-    ]:
+    for text in ["Complete the security check", "Sign in", "Log in", "Login"]:
         try:
             btn = f'button:contains("{text}")'
             if sb.is_element_visible(btn, timeout=2):
@@ -353,23 +396,21 @@ def login(sb) -> bool:
             continue
     if not clicked:
         try:
-            password_el.send_keys("\n")
+            sb.press_keys("input[type='password']", "\n")
             print("⌨️ 回车提交")
         except Exception:
-            try:
-                sb.press_keys("input[type='password']", "\n")
-            except Exception:
-                pass
+            pass
 
     print("⏳ 等待登录成功...")
     for _ in range(22):
         time.sleep(1)
         url = (sb.get_current_url() or "").lower()
         src = (sb.get_page_source() or "").lower()
+        if "welcome back" in src and "password" in src:
+            continue
         if any(k in src for k in ("logout", "sign out", "dashboard", "servers")):
-            if "login" not in url or "welcome back" not in src:
-                print(f"✅ 登录成功: {sb.get_current_url()}")
-                return True
+            print(f"✅ 登录成功: {sb.get_current_url()}")
+            return True
         if "/server" in url and "login" not in url:
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
@@ -379,6 +420,7 @@ def login(sb) -> bool:
     return False
 
 
+# ---------- 开机 ----------
 def check_and_power_on(sb) -> None:
     print(f"\n🖥️ 进入服务器: {SERVER_URL}")
     sb.open(SERVER_URL)
@@ -407,10 +449,11 @@ def check_and_power_on(sb) -> None:
         except Exception:
             continue
 
-    print("⚠️ 未找到开机按钮")
+    print("⚠️ 未找到开机按钮（需按真实 DOM 改选择器）")
     sb.save_screenshot("no_power_btn.png")
 
 
+# ---------- 续期 ----------
 def do_renew(sb) -> None:
     print("\n🔄 尝试续期...")
     if SERVER_ID not in (sb.get_current_url() or ""):
@@ -462,6 +505,7 @@ def do_renew(sb) -> None:
     send_tg("✅", "续期操作已执行", f"服务器 {SERVER_ID}")
 
 
+# ---------- 主流程 ----------
 def main() -> None:
     print("#" * 36)
     print("  Host-Ship Auto Renew (SeleniumBase UC)")
@@ -472,7 +516,7 @@ def main() -> None:
         raise SystemExit(1)
 
     proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
-    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连")
+    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连（过盾失败时建议住宅代理）")
 
     with SB(
         uc=True,
@@ -487,7 +531,6 @@ def main() -> None:
                 sb.open("https://api.ip.sb/ip")
                 time.sleep(2)
                 body = sb.get_text("body") or sb.get_page_source() or ""
-                # 只取纯 IP 行
                 for line in body.splitlines():
                     line = line.strip()
                     if line and all(c.isdigit() or c == "." for c in line):
