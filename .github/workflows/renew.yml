@@ -1,28 +1,73 @@
-name: 🚀 Host-Ship API 续期
+name: Host-Ship Auto Renew
 
 on:
   schedule:
-    - cron: '0 1 */3 * *'
-  workflow_dispatch: {}
+    # 按你的到期节奏改，示例：每 2 天 UTC 14:30
+    - cron: '30 14 */2 * *'
+  workflow_dispatch:
 
 jobs:
   renew:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - name: 安装依赖
-        run: pip install requests
-      - name: 调用续期接口
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+          pip install -r requirements.txt
+          seleniumbase install chromedriver
+
+      # 可选：与 katabump-renew 相同，用 NODE_LINK 起本地代理
+      - name: 设置代理 (可选)
+        continue-on-error: true
         env:
-          RENEW_URL: ${{ secrets.RENEW_URL }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          if [ -n "$NODE_LINK" ]; then
+            bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh) || true
+            echo "IS_PROXY=true" >> $GITHUB_ENV
+            echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
+          fi
+
+      - name: 运行续期
+        env:
+          EMAIL: ${{ secrets.EMAIL }}
+          PASSWORD: ${{ secrets.PASSWORD }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
-          SESSION_COOKIE: ${{ secrets.SESSION_COOKIE }}
-          AUTH_HEADER: ${{ secrets.AUTH_HEADER }}
-          RENEW_METHOD: ${{ secrets.RENEW_METHOD }}
-          RENEW_BODY: ${{ secrets.RENEW_BODY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python3 renew.py
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            python3 app.py
+
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: |
+            *.png
+          if-no-files-found: ignore
+
+      - name: 更新 time.txt（防 60 天停用）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
+          git add time.txt
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "chore: update time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+            git push
+          fi
