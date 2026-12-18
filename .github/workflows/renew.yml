@@ -2,7 +2,7 @@ name: Host-Ship Auto Renew
 
 on:
   schedule:
-    - cron: '30 14 */2 * *'   # 按到期节奏改
+    - cron: '30 14 */2 * *'
   workflow_dispatch:
 
 jobs:
@@ -25,10 +25,10 @@ jobs:
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
           pip install -U pip
           pip install -r requirements.txt
-          patchright install chromium || true
-          playwright install --with-deps chromium || true
+          # SeleniumBase 会拉 chrome；确保有图形栈
+          python -c "from seleniumbase import Driver; print('sb ok')"
 
-      - name: 设置代理 (可选)
+      - name: 设置代理 (强烈建议)
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
