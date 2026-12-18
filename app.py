@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 Host-Ship 自动续期 / 开机
-过盾：SeleniumBase UC + uc_gui_click_captcha（对齐 katabump-renew）
-填表：JS arguments[0]/[1]（修复 undefined 问题）
+- 登录 + Turnstile：SeleniumBase UC + uc_gui_click_captcha
+- 续期：服务器页右侧栏（到期旁的按钮；顶满时显示 Maximum 14 days reached）
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 import subprocess
 
@@ -85,88 +86,66 @@ _FIND_INPUTS_JS = """
 })()
 """
 
-# 关键：用 arguments[0]/[1] 接收 Python 传入的 email/password
 _FILL_JS = """
-const email = arguments[0];
-const password = arguments[1];
-const all = Array.from(document.querySelectorAll('input'));
-const visible = all.filter(el => {
-    const t = (el.type || 'text').toLowerCase();
-    if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-});
-
-function setVal(el, val) {
-    const setter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value'
-    ).set;
-    el.focus();
-    if (setter) setter.call(el, val);
-    else el.value = val;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-    el.dispatchEvent(new Event('blur', { bubbles: true }));
-}
-
-let emailEl = null;
-let pwdEl = null;
-
-for (const el of visible) {
-    const t = (el.type || '').toLowerCase();
-    const ph = (el.placeholder || '').toLowerCase();
-    const n = (el.name || '').toLowerCase();
-    const ac = (el.autocomplete || '').toLowerCase();
-    if (t === 'password') {
-        pwdEl = el;
-        continue;
-    }
-    if (
-        t === 'email' ||
-        ph.includes('email') ||
-        ph.includes('user') ||
-        n.includes('email') ||
-        n.includes('user') ||
-        ac.includes('email') ||
-        ac.includes('username')
-    ) {
-        emailEl = el;
-    }
-}
-
-if (!emailEl) {
-    for (const el of visible) {
+return (function(email, password) {
+    const all = Array.from(document.querySelectorAll('input'));
+    const visible = all.filter(el => {
         const t = (el.type || 'text').toLowerCase();
-        if (t === 'text' || t === 'email' || t === '') {
-            emailEl = el;
-            break;
+        if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    });
+
+    function setVal(el, val) {
+        const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value'
+        ).set;
+        el.focus();
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+    }
+
+    let emailEl = null;
+    let pwdEl = null;
+
+    for (const el of visible) {
+        const t = (el.type || '').toLowerCase();
+        const ph = (el.placeholder || '').toLowerCase();
+        const n = (el.name || '').toLowerCase();
+        const ac = (el.autocomplete || '').toLowerCase();
+        if (t === 'password') { pwdEl = el; continue; }
+        if (
+            t === 'email' || ph.includes('email') || ph.includes('user') ||
+            n.includes('email') || n.includes('user') ||
+            ac.includes('email') || ac.includes('username')
+        ) emailEl = el;
+    }
+    if (!emailEl) {
+        for (const el of visible) {
+            const t = (el.type || 'text').toLowerCase();
+            if (t === 'text' || t === 'email' || t === '') { emailEl = el; break; }
         }
     }
-}
-
-if (!emailEl || !pwdEl) {
+    if (!emailEl || !pwdEl) {
+        return {
+            ok: false, email: !!emailEl, password: !!pwdEl,
+            inputs: visible.map(el => ({
+                type: el.type, placeholder: el.placeholder, name: el.name
+            }))
+        };
+    }
+    setVal(emailEl, email);
+    setVal(pwdEl, password);
     return {
-        ok: false,
-        email: !!emailEl,
-        password: !!pwdEl,
-        inputs: visible.map(el => ({
-            type: el.type,
-            placeholder: el.placeholder,
-            name: el.name
-        }))
+        ok: true, email: true, password: true,
+        filledEmail: String(emailEl.value || ''),
+        filledPwdLen: (password || '').length
     };
-}
-
-setVal(emailEl, email);
-setVal(pwdEl, password);
-return {
-    ok: true,
-    email: true,
-    password: true,
-    filledEmail: String(emailEl.value || ''),
-    filledPwdLen: (password || '').length
-};
+})(arguments[0], arguments[1]);
 """
 
 
@@ -218,20 +197,17 @@ def fill_login_form(sb, email: str, password: str) -> bool:
     except Exception as e:
         print(f"⚠️ 列举 input 失败: {e}")
 
-    # 方式 1：纯 JS（arguments 传参）
     try:
         result = sb.execute_script(_FILL_JS, email, password)
         print(f"📝 JS 填写结果: {result}")
         if result and result.get("ok"):
             filled = str(result.get("filledEmail") or "")
-            if filled in ("", "undefined", "null") or "@" not in filled:
-                print(f"⚠️ JS 写入异常 filledEmail={filled!r}，改用 SB type")
-            else:
+            if filled and filled not in ("undefined", "null") and "@" in filled:
                 return True
+            print(f"⚠️ JS filledEmail 异常: {filled!r}，改用 SB type")
     except Exception as e:
         print(f"⚠️ JS 填写异常: {e}")
 
-    # 方式 2：SeleniumBase 选择器
     selectors_email = [
         'input[placeholder="Username or Email"]',
         'input[placeholder*="Username"]',
@@ -239,7 +215,6 @@ def fill_login_form(sb, email: str, password: str) -> bool:
         'input[name="username"]',
         'input[name="email"]',
         'input[type="email"]',
-        'input[autocomplete="username"]',
         'input[type="text"]',
     ]
     filled_email = False
@@ -248,7 +223,6 @@ def fill_login_form(sb, email: str, password: str) -> bool:
             if sb.is_element_present(sel):
                 sb.click(sel)
                 time.sleep(0.2)
-                # 先清空再输入
                 try:
                     sb.clear(sel)
                 except Exception:
@@ -406,7 +380,6 @@ def login(sb) -> bool:
     else:
         print("ℹ️ 未检测到 Turnstile")
 
-    # 提交前再确认 token
     if not sb.execute_script(_SOLVED_JS):
         print("⚠️ 提交前 Turnstile 无 token，再处理一次...")
         if not handle_turnstile(sb):
@@ -444,7 +417,7 @@ def login(sb) -> bool:
             return False
         if "welcome back" in src and "password" in src:
             continue
-        if any(k in src for k in ("logout", "sign out", "dashboard", "servers")):
+        if any(k in src for k in ("logout", "sign out", "dashboard", "servers", "控制台")):
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
         if "/server" in url and "login" not in url and "auth/login" not in url:
@@ -465,9 +438,12 @@ def check_and_power_on(sb) -> None:
 
     src = (sb.get_page_source() or "").lower()
     offline = any(k in src for k in ("offline", "stopped", "powered off", "关机", "离线"))
-    online = any(k in src for k in ("online", "running", "active", "运行中"))
+    online = any(
+        k in src for k in ("online", "running", "active", "运行中", "app is running", "uptime")
+    )
     print(f"启发式 offline={offline} online={online}")
 
+    # 右侧有 Start 且控制台在跑 → 视为在线
     if online and not offline:
         print("✅ 看起来在线，跳过开机")
         return
@@ -485,48 +461,162 @@ def check_and_power_on(sb) -> None:
         except Exception:
             continue
 
-    print("⚠️ 未找到开机按钮（需按真实 DOM 改选择器）")
+    print("⚠️ 未找到开机按钮")
     sb.save_screenshot("no_power_btn.png")
 
 
-# ---------- 续期 ----------
+# ---------- 续期（右侧栏） ----------
+def _parse_days_left(src: str) -> int | None:
+    """从页面文案解析剩余天数，如 '14 Days' / '14 days'"""
+    m = re.search(r"(\d+)\s*[Dd]ays?", src)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*天", src)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def do_renew(sb) -> None:
-    print("\n🔄 尝试续期...")
+    """
+    续期按钮在服务器页右侧：
+    - 可续期时：通常是 Renew / 续期 / Extend 等
+    - 已顶满：显示 'Maximum 14 days reached'，且提示低于 14 天才能再续
+    """
+    print("\n🔄 尝试续期（服务器页右侧栏）...")
     if SERVER_ID not in (sb.get_current_url() or ""):
         sb.open(SERVER_URL)
-        time.sleep(4)
-    sb.save_screenshot("before_renew.png")
+        time.sleep(5)
+    else:
+        time.sleep(2)
 
-    clicked = False
-    for name in ["Renew", "续期", "Extend", "Renew now"]:
-        try:
-            for tag in ("button", "a"):
-                sel = f'{tag}:contains("{name}")'
-                if sb.is_element_visible(sel, timeout=1):
+    sb.save_screenshot("before_renew.png")
+    src = sb.get_page_source() or ""
+    src_l = src.lower()
+
+    days = _parse_days_left(src)
+    if days is not None:
+        print(f"📅 解析到剩余天数约: {days}")
+
+    # 已顶满 14 天
+    if "maximum 14 days reached" in src_l or "maximum 14 days" in src_l:
+        print("ℹ️ 已达 Maximum 14 days reached，当前无法续期")
+        print("   提示：剩余天数低于 14 时才能再点续期")
+        send_tg(
+            "ℹ️",
+            "已达续期上限",
+            f"Maximum 14 days reached\n剩余约 {days if days is not None else '?'} 天\n低于 14 天后再跑即可",
+        )
+        sb.save_screenshot("renew_maxed.png")
+        return
+
+    # 可点击的续期相关文案（按优先级）
+    renew_texts = [
+        "Renew",
+        "续期",
+        "Extend",
+        "Renew now",
+        "Extend time",
+        "Add days",
+        "Claim",
+        "Keep alive",
+    ]
+
+    # 先打印右侧附近按钮，方便调试
+    try:
+        items = sb.execute_script(
+            """
+            return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+              .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              })
+              .map(el => (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' '))
+              .filter(t => t && t.length < 100)
+              .slice(0, 50);
+            """
+        )
+        print("🧭 页面可点击文案:")
+        for t in items or []:
+            print(f"   - {t!r}")
+    except Exception as e:
+        print(f"⚠️ dump 失败: {e}")
+
+    clicked = None
+    for name in renew_texts:
+        for tag in ("button", "a"):
+            sel = f'{tag}:contains("{name}")'
+            try:
+                if sb.is_element_present(sel):
+                    # 避免点到 Maximum... 这种禁用态
+                    txt = ""
+                    try:
+                        txt = (sb.get_text(sel) or "").lower()
+                    except Exception:
+                        pass
+                    if "maximum" in txt and "14" in txt:
+                        continue
                     sb.click(sel)
                     print(f"✅ 点击续期: {name}")
-                    clicked = True
+                    clicked = name
                     break
-            if clicked:
-                break
-        except Exception:
-            continue
+            except Exception:
+                continue
+        if clicked:
+            break
 
     if not clicked:
-        print("⚠️ 未找到续期按钮（可能未到期）")
+        # 有时按钮没有标准文字，尝试点包含日历/clock 且靠近 “days” 的区域
+        try:
+            hit = sb.execute_script(
+                """
+                const nodes = Array.from(document.querySelectorAll('button, a, div[role="button"], span'));
+                for (const el of nodes) {
+                    const t = (el.innerText || el.textContent || '').trim();
+                    const low = t.toLowerCase();
+                    if (!t || t.length > 60) continue;
+                    if (low.includes('maximum') && low.includes('14')) continue;
+                    if (
+                        low.includes('renew') || low.includes('extend') ||
+                        t.includes('续期') ||
+                        (low.includes('day') && (low.includes('add') || low.includes('claim')))
+                    ) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            el.click();
+                            return t;
+                        }
+                    }
+                }
+                return null;
+                """
+            )
+            if hit:
+                print(f"✅ JS 点击续期相关: {hit!r}")
+                clicked = hit
+        except Exception as e:
+            print(f"⚠️ JS 点击失败: {e}")
+
+    if not clicked:
+        print("⚠️ 未找到可点的续期按钮（可能未到续期窗口）")
+        send_tg(
+            "ℹ️",
+            "未找到可点续期按钮",
+            f"剩余约 {days if days is not None else '?'} 天\n若显示 Maximum 14 days reached 属正常",
+        )
         sb.save_screenshot("no_renew_btn.png")
-        send_tg("ℹ️", "未找到续期按钮", "可能未到续期时间")
         return
 
     time.sleep(2)
+    # 弹窗可能再出 Turnstile
     try:
         if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
-            print("🔐 弹窗内再次处理 Turnstile...")
+            print("🔐 弹窗内处理 Turnstile...")
             handle_turnstile(sb)
     except Exception:
         pass
 
-    for name in ["Confirm", "OK", "Yes", "Renew", "确认", "确定"]:
+    for name in ["Confirm", "OK", "Yes", "Renew", "确认", "确定", "Continue"]:
         try:
             sel = f'button:contains("{name}")'
             if sb.is_element_visible(sel, timeout=2):
@@ -536,9 +626,17 @@ def do_renew(sb) -> None:
         except Exception:
             continue
 
-    time.sleep(6)
+    time.sleep(5)
     sb.save_screenshot("after_renew.png")
-    send_tg("✅", "续期操作已执行", f"服务器 {SERVER_ID}")
+    src2 = sb.get_page_source() or ""
+    days2 = _parse_days_left(src2)
+    detail = f"点击: {clicked}"
+    if days is not None or days2 is not None:
+        detail += f"\n续期前约 {days} 天 → 后约 {days2} 天"
+    if "maximum 14 days reached" in src2.lower():
+        detail += "\n当前已显示 Maximum 14 days reached"
+    send_tg("✅", "续期操作已执行", detail)
+    print("✅ 续期流程结束")
 
 
 # ---------- 主流程 ----------
@@ -550,11 +648,9 @@ def main() -> None:
     if not EMAIL or not PASSWORD:
         print("❌ 请设置 Secrets: EMAIL / PASSWORD")
         raise SystemExit(1)
-    if "@" not in EMAIL:
-        print(f"⚠️ EMAIL 看起来不像邮箱: {EMAIL[:3]}***")
 
     proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
-    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连（过盾失败时建议住宅代理）")
+    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连")
 
     with SB(
         uc=True,
@@ -574,8 +670,6 @@ def main() -> None:
                     if line and all(c.isdigit() or c == "." for c in line):
                         print(f"📍 出口 IP: {line}")
                         break
-                else:
-                    print(f"📍 出口信息: {body[:80].strip()}")
             except Exception:
                 pass
 
