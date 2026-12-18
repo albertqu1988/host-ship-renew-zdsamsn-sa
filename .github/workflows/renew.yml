@@ -1,8 +1,7 @@
-name: 🚀 Host-Ship 自动保活 (云端登录版)
+name: 🚀 Host-Ship 自动登录保活 (Xvfb 有头模式)
 
 on:
   schedule:
-    # 每 3 天 UTC 01:00 (北京时间 09:00) 运行一次
     - cron: '0 1 */3 * *'
   workflow_dispatch: {}
 
@@ -11,7 +10,7 @@ permissions:
 
 jobs:
   keepalive:
-    name: 🛠️ Host-Ship 自动登录与保活
+    name: 🛠️ Host-Ship Login & Keep Alive
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -28,14 +27,17 @@ jobs:
           set -ex
           sudo apt-get update
           sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
-          pip install requests patchright deflare
+          pip install requests patchright patchright-turnstile deflare
           patchright install chromium --with-deps
 
-      - name: 🚀 运行保活脚本 (Xvfb 有头模式)
+      - name: 🚀 运行登录保活脚本
         env:
           HOSTSHIP_EMAIL: ${{ secrets.HOSTSHIP_EMAIL }}
           HOSTSHIP_PASSWORD: ${{ secrets.HOSTSHIP_PASSWORD }}
           HOSTSHIP_SERVER_URL: ${{ secrets.HOSTSHIP_SERVER_URL }}
+          HOSTSHIP_PROXY: ${{ secrets.HOSTSHIP_PROXY }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+          PEAK_API_KEY: ${{ secrets.PEAK_API_KEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TZ: Asia/Shanghai
