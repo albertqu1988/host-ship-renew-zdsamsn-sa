@@ -3,7 +3,8 @@
 """
 Host-Ship 自动续期 / 开机
 - 登录 + Turnstile：SeleniumBase UC + uc_gui_click_captcha
-- 续期：服务器页右侧栏（到期旁的按钮；顶满时显示 Maximum 14 days reached）
+- 续期：服务器页右侧栏（顶满显示 Maximum 14 days reached）
+- 通知：Telegram 文字 + 截图
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}"
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
-# ---------- Turnstile JS ----------
+# ---------- Turnstile / 填表 JS ----------
 _EXPAND_JS = """
 (function() {
     var ts = document.querySelector('input[name="cf-turnstile-response"]');
@@ -177,6 +178,44 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
         print("📩 TG 成功" if r.status_code == 200 else f"⚠️ TG 失败: {r.text[:200]}")
     except Exception as e:
         print(f"⚠️ TG 异常: {e}")
+
+
+def send_tg_photo(path: str, caption: str = "") -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("ℹ️ 未配置 TG，跳过截图推送")
+        return
+    if not path or not os.path.isfile(path):
+        print(f"⚠️ 截图不存在: {path}")
+        return
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                data={
+                    "chat_id": TG_CHAT_ID,
+                    "caption": (caption or path)[:1000],
+                },
+                files={"photo": f},
+                timeout=60,
+            )
+        if r.status_code == 200:
+            print(f"📸 截图已推送: {path}")
+        else:
+            print(f"⚠️ 截图推送失败: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"⚠️ 截图推送异常: {e}")
+
+
+def shot(sb, name: str, caption: str = "", push: bool = True) -> str:
+    try:
+        sb.save_screenshot(name)
+        print(f"📷 截图: {name}")
+        if push:
+            send_tg_photo(name, caption or name)
+        return name
+    except Exception as e:
+        print(f"⚠️ 截图失败 {name}: {e}")
+        return ""
 
 
 # ---------- 填表 ----------
@@ -346,11 +385,11 @@ def login(sb) -> bool:
 
     if not form_ok:
         print("⚠️ 未等到 password，仍尝试填写...")
-        sb.save_screenshot("login_wait_timeout.png")
+        shot(sb, "login_wait_timeout.png", "⚠️ 登录表单等待超时")
 
     if not fill_login_form(sb, EMAIL, PASSWORD):
         print("❌ 无法填写邮箱/密码")
-        sb.save_screenshot("login_no_email.png")
+        shot(sb, "login_no_email.png", "❌ 找不到邮箱/密码框")
         return False
 
     print("✅ 邮箱/密码已填")
@@ -375,7 +414,7 @@ def login(sb) -> bool:
 
     if ts_found:
         if not handle_turnstile(sb):
-            sb.save_screenshot("login_turnstile_fail.png")
+            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
@@ -383,7 +422,7 @@ def login(sb) -> bool:
     if not sb.execute_script(_SOLVED_JS):
         print("⚠️ 提交前 Turnstile 无 token，再处理一次...")
         if not handle_turnstile(sb):
-            sb.save_screenshot("login_turnstile_fail.png")
+            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 提交前仍失败")
             return False
 
     time.sleep(0.8)
@@ -413,7 +452,7 @@ def login(sb) -> bool:
         src = (sb.get_page_source() or "").lower()
         if "invalid credentials" in src:
             print("❌ 账号或密码错误（Invalid credentials）")
-            sb.save_screenshot("login_bad_credentials.png")
+            shot(sb, "login_bad_credentials.png", "❌ Invalid credentials")
             return False
         if "welcome back" in src and "password" in src:
             continue
@@ -425,7 +464,7 @@ def login(sb) -> bool:
             return True
 
     print(f"❌ 登录失败: {sb.get_current_url()}")
-    sb.save_screenshot("login_failed.png")
+    shot(sb, "login_failed.png", "❌ 登录失败")
     return False
 
 
@@ -434,7 +473,7 @@ def check_and_power_on(sb) -> None:
     print(f"\n🖥️ 进入服务器: {SERVER_URL}")
     sb.open(SERVER_URL)
     time.sleep(5)
-    sb.save_screenshot("server_page.png")
+    shot(sb, "server_page.png", "🖥️ 服务器页面", push=True)
 
     src = (sb.get_page_source() or "").lower()
     offline = any(k in src for k in ("offline", "stopped", "powered off", "关机", "离线"))
@@ -443,7 +482,6 @@ def check_and_power_on(sb) -> None:
     )
     print(f"启发式 offline={offline} online={online}")
 
-    # 右侧有 Start 且控制台在跑 → 视为在线
     if online and not offline:
         print("✅ 看起来在线，跳过开机")
         return
@@ -455,19 +493,18 @@ def check_and_power_on(sb) -> None:
                 sb.click(btn)
                 print(f"✅ 已点击开机: {name}")
                 time.sleep(8)
-                sb.save_screenshot("after_power_on.png")
+                shot(sb, "after_power_on.png", f"⚡ 已尝试开机: {name}")
                 send_tg("⚡", "已尝试开机", name)
                 return
         except Exception:
             continue
 
     print("⚠️ 未找到开机按钮")
-    sb.save_screenshot("no_power_btn.png")
+    shot(sb, "no_power_btn.png", "⚠️ 离线但未找到开机按钮")
 
 
-# ---------- 续期（右侧栏） ----------
+# ---------- 续期 ----------
 def _parse_days_left(src: str) -> int | None:
-    """从页面文案解析剩余天数，如 '14 Days' / '14 days'"""
     m = re.search(r"(\d+)\s*[Dd]ays?", src)
     if m:
         return int(m.group(1))
@@ -478,11 +515,6 @@ def _parse_days_left(src: str) -> int | None:
 
 
 def do_renew(sb) -> None:
-    """
-    续期按钮在服务器页右侧：
-    - 可续期时：通常是 Renew / 续期 / Extend 等
-    - 已顶满：显示 'Maximum 14 days reached'，且提示低于 14 天才能再续
-    """
     print("\n🔄 尝试续期（服务器页右侧栏）...")
     if SERVER_ID not in (sb.get_current_url() or ""):
         sb.open(SERVER_URL)
@@ -490,27 +522,24 @@ def do_renew(sb) -> None:
     else:
         time.sleep(2)
 
-    sb.save_screenshot("before_renew.png")
+    shot(sb, "before_renew.png", "🔄 续期前", push=True)
     src = sb.get_page_source() or ""
     src_l = src.lower()
-
     days = _parse_days_left(src)
     if days is not None:
         print(f"📅 解析到剩余天数约: {days}")
 
-    # 已顶满 14 天
     if "maximum 14 days reached" in src_l or "maximum 14 days" in src_l:
         print("ℹ️ 已达 Maximum 14 days reached，当前无法续期")
-        print("   提示：剩余天数低于 14 时才能再点续期")
-        send_tg(
-            "ℹ️",
-            "已达续期上限",
-            f"Maximum 14 days reached\n剩余约 {days if days is not None else '?'} 天\n低于 14 天后再跑即可",
+        detail = (
+            f"Maximum 14 days reached\n"
+            f"剩余约 {days if days is not None else '?'} 天\n"
+            f"低于 14 天后再跑即可"
         )
-        sb.save_screenshot("renew_maxed.png")
+        send_tg("ℹ️", "已达续期上限", detail)
+        shot(sb, "renew_maxed.png", "ℹ️ Maximum 14 days reached")
         return
 
-    # 可点击的续期相关文案（按优先级）
     renew_texts = [
         "Renew",
         "续期",
@@ -522,7 +551,6 @@ def do_renew(sb) -> None:
         "Keep alive",
     ]
 
-    # 先打印右侧附近按钮，方便调试
     try:
         items = sb.execute_script(
             """
@@ -548,7 +576,6 @@ def do_renew(sb) -> None:
             sel = f'{tag}:contains("{name}")'
             try:
                 if sb.is_element_present(sel):
-                    # 避免点到 Maximum... 这种禁用态
                     txt = ""
                     try:
                         txt = (sb.get_text(sel) or "").lower()
@@ -566,7 +593,6 @@ def do_renew(sb) -> None:
             break
 
     if not clicked:
-        # 有时按钮没有标准文字，尝试点包含日历/clock 且靠近 “days” 的区域
         try:
             hit = sb.execute_script(
                 """
@@ -604,11 +630,10 @@ def do_renew(sb) -> None:
             "未找到可点续期按钮",
             f"剩余约 {days if days is not None else '?'} 天\n若显示 Maximum 14 days reached 属正常",
         )
-        sb.save_screenshot("no_renew_btn.png")
+        shot(sb, "no_renew_btn.png", "ℹ️ 未找到续期按钮")
         return
 
     time.sleep(2)
-    # 弹窗可能再出 Turnstile
     try:
         if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
             print("🔐 弹窗内处理 Turnstile...")
@@ -627,7 +652,7 @@ def do_renew(sb) -> None:
             continue
 
     time.sleep(5)
-    sb.save_screenshot("after_renew.png")
+    shot(sb, "after_renew.png", "✅ 续期后页面")
     src2 = sb.get_page_source() or ""
     days2 = _parse_days_left(src2)
     detail = f"点击: {clicked}"
@@ -678,6 +703,7 @@ def main() -> None:
                 send_tg("❌", "登录失败", "")
                 raise SystemExit(1)
 
+            send_tg("✅", "登录成功", "")
             check_and_power_on(sb)
             do_renew(sb)
             print("\n✅ 流程结束")
@@ -686,7 +712,7 @@ def main() -> None:
         except Exception as e:
             print(f"\n❌ 异常: {e}")
             try:
-                sb.save_screenshot("error.png")
+                shot(sb, "error.png", f"❌ 脚本异常: {str(e)[:200]}")
             except Exception:
                 pass
             send_tg("❌", "脚本异常", str(e)[:200])
