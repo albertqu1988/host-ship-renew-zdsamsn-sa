@@ -2,7 +2,6 @@ name: Host-Ship Auto Renew
 
 on:
   schedule:
-    # 按你的到期节奏改，示例：每 2 天 UTC 14:30
     - cron: '30 14 */2 * *'
   workflow_dispatch:
 
@@ -24,10 +23,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+          pip install -U pip
           pip install -r requirements.txt
-          seleniumbase install chromedriver
+          patchright install chromium || true
+          playwright install --with-deps chromium || true
 
-      # 可选：与 katabump-renew 相同，用 NODE_LINK 起本地代理
       - name: 设置代理 (可选)
         continue-on-error: true
         env:
@@ -55,11 +55,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: screenshots
-          path: |
-            *.png
+          path: '*.png'
           if-no-files-found: ignore
 
-      - name: 更新 time.txt（防 60 天停用）
+      - name: 更新 time.txt
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
