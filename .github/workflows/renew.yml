@@ -1,4 +1,4 @@
-name: 🚀 Host-Ship 自动登录保活 (Xvfb 有头模式)
+name: 🚀 Host-Ship 自动登录保活 (全代理支持版)
 
 on:
   schedule:
@@ -22,11 +22,20 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装依赖
+      - name: 🛠️ 安装系统依赖与 Xray-core
         run: |
           set -ex
           sudo apt-get update
-          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+          sudo apt-get install -y xvfb unzip curl libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+          # 预装 Xray-core，支持 vmess / vless / trojan / ss 等代理
+          curl -L -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -o /tmp/xray.zip -d /usr/local/bin/
+          chmod +x /usr/local/bin/xray
+          xray version
+
+      - name: 🐍 安装 Python 依赖
+        run: |
+          set -ex
           pip install requests patchright patchright-turnstile deflare
           patchright install chromium --with-deps
 
