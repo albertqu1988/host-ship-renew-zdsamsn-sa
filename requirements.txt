@@ -1,3 +1,2 @@
-patchright
-playwright
+seleniumbase
 requests
