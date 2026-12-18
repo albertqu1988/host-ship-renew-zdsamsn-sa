@@ -1,30 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Host-Ship 自动续期 / 开机脚本
-- 优先 Patchright（过 CF 更稳），失败回退 Playwright
-- 参考 katabump-renew：Turnstile token 检测 + 点击/等待
-- GitHub Actions 需配合 xvfb-run（headless=False）
+Host-Ship 自动续期 / 开机
+过盾方式对齐 zdsa01/katabump-renew：SeleniumBase UC + uc_gui_click_captcha
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
-from pathlib import Path
+import subprocess
 
 import requests
+from seleniumbase import SB
 
-# ---------- 浏览器引擎 ----------
-try:
-    from patchright.async_api import async_playwright, Page, BrowserContext
-    ENGINE = "patchright"
-except ModuleNotFoundError:
-    from playwright.async_api import async_playwright, Page, BrowserContext
-    ENGINE = "playwright"
-
-# ---------- 配置（环境变量） ----------
+# ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
 PASSWORD = os.environ.get("PASSWORD", "").strip()
 SERVER_ID = os.environ.get("SERVER_ID", "749b2d00").strip()
@@ -33,14 +23,50 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
 BASE_URL = "https://panel.host-ship.com"
 SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}"
-PROFILE_DIR = Path(os.environ.get("PROFILE_DIR", "./browser_profile")).resolve()
-SCREENSHOT_DIR = Path(".")
 
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
+# ---------- JS（与 katabump 一致） ----------
+_EXPAND_JS = """
+(function() {
+    var ts = document.querySelector('input[name="cf-turnstile-response"]');
+    if (!ts) return 'no-turnstile';
+    var el = ts;
+    for (var i = 0; i < 20; i++) {
+        el = el.parentElement;
+        if (!el) break;
+        var s = window.getComputedStyle(el);
+        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
+            el.style.overflow = 'visible';
+        el.style.minWidth = 'max-content';
+    }
+    document.querySelectorAll('iframe').forEach(function(f){
+        if (f.src && f.src.includes('challenges.cloudflare.com')) {
+            f.style.width = '300px'; f.style.height = '65px';
+            f.style.minWidth = '300px';
+            f.style.visibility = 'visible'; f.style.opacity = '1';
+        }
+    });
+    return 'done';
+})()
+"""
 
-# ---------- Telegram ----------
+_EXISTS_JS = """
+(function(){
+    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
+})()
+"""
+
+_SOLVED_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    return !!(i && i.value && i.value.length > 20);
+})()
+"""
+
+
+# ---------- TG ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -65,247 +91,184 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
             json={"chat_id": TG_CHAT_ID, "text": text},
             timeout=15,
         )
-        print("📩 TG 推送成功" if r.status_code == 200 else f"⚠️ TG 失败: {r.text[:200]}")
+        print("📩 TG 成功" if r.status_code == 200 else f"⚠️ TG 失败: {r.text[:200]}")
     except Exception as e:
         print(f"⚠️ TG 异常: {e}")
 
 
-def send_tg_photo(path: str | Path, caption: str = "") -> None:
-    path = Path(path)
-    if not TG_BOT_TOKEN or not TG_CHAT_ID or not path.exists():
-        return
-    try:
-        with path.open("rb") as f:
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-                data={"chat_id": TG_CHAT_ID, "caption": caption[:1000]},
-                files={"photo": f},
-                timeout=30,
-            )
-        print(f"📸 截图已推送: {path.name}")
-    except Exception as e:
-        print(f"⚠️ 截图推送失败: {e}")
+def js_fill(sb, selector: str, text: str) -> None:
+    safe = text.replace("\\", "\\\\").replace('"', '\\"')
+    sb.execute_script(
+        f"""
+    (function(){{
+        var el = document.querySelector('{selector}');
+        if (!el) return;
+        var setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value'
+        ).set;
+        if (setter) setter.call(el, "{safe}");
+        else el.value = "{safe}";
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }})()
+    """
+    )
 
 
-async def shot(page: Page, name: str) -> Path:
-    p = SCREENSHOT_DIR / name
-    await page.screenshot(path=str(p), full_page=True)
-    print(f"📷 截图: {p}")
-    return p
-
-
-# ---------- Turnstile ----------
-async def turnstile_solved(page: Page) -> bool:
-    try:
-        return await page.evaluate(
-            """() => {
-                const i = document.querySelector('input[name="cf-turnstile-response"]');
-                return !!(i && i.value && i.value.length > 20);
-            }"""
-        )
-    except Exception:
-        return False
-
-
-async def expand_turnstile(page: Page) -> None:
-    try:
-        await page.evaluate(
-            """() => {
-                const ts = document.querySelector('input[name="cf-turnstile-response"]');
-                if (!ts) return;
-                let el = ts;
-                for (let i = 0; i < 20 && el; i++) {
-                    el = el.parentElement;
-                    if (!el) break;
-                    const s = getComputedStyle(el);
-                    if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-                        el.style.overflow = 'visible';
-                    el.style.minWidth = 'max-content';
-                }
-                document.querySelectorAll('iframe').forEach(f => {
-                    if (f.src && f.src.includes('challenges.cloudflare.com')) {
-                        f.style.width = '300px';
-                        f.style.height = '65px';
-                        f.style.minWidth = '300px';
-                        f.style.visibility = 'visible';
-                        f.style.opacity = '1';
-                    }
-                });
-            }"""
-        )
-    except Exception:
-        pass
-
-
-async def click_turnstile_widget(page: Page) -> None:
-    """尽量点到 Turnstile 复选框区域"""
-    await expand_turnstile(page)
-    # 1) 点 cf-turnstile 容器
-    try:
-        box = page.locator(".cf-turnstile, [data-sitekey]").first
-        if await box.count() > 0:
-            b = await box.bounding_box()
-            if b:
-                await page.mouse.click(b["x"] + min(28, b["width"] * 0.15), b["y"] + b["height"] / 2)
-                return
-    except Exception:
-        pass
-    # 2) 点 challenges iframe
-    try:
-        for frame in page.frames:
-            if "challenges.cloudflare.com" in (frame.url or ""):
-                el = frame.locator("body")
-                fb = await el.bounding_box()
-                if fb:
-                    await page.mouse.click(fb["x"] + 30, fb["y"] + fb["height"] / 2)
-                    return
-    except Exception:
-        pass
-    # 3) 通用 iframe
-    try:
-        iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first
-        if await iframe.count() > 0:
-            b = await iframe.bounding_box()
-            if b:
-                await page.mouse.click(b["x"] + 30, b["y"] + b["height"] / 2)
-    except Exception:
-        pass
-
-
-async def handle_turnstile(page: Page, max_attempts: int = 8) -> bool:
+def handle_turnstile(sb) -> bool:
+    """完全对齐 katabump-renew：展开 + uc_gui_click_captcha"""
     print("🔍 处理 Cloudflare Turnstile...")
-    await page.wait_for_timeout(1500)
+    time.sleep(2)
 
-    if await turnstile_solved(page):
-        print("✅ Turnstile 已静默通过")
+    if sb.execute_script(_SOLVED_JS):
+        print("✅ 已静默通过")
         return True
 
-    for attempt in range(1, max_attempts + 1):
-        if await turnstile_solved(page):
-            print(f"✅ Turnstile 通过（第 {attempt - 1} 次后）")
+    for _ in range(3):
+        try:
+            sb.execute_script(_EXPAND_JS)
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    for attempt in range(8):
+        if sb.execute_script(_SOLVED_JS):
+            print(f"✅ Turnstile 通过（第 {attempt} 次后）")
             return True
 
-        print(f"🖱️ 第 {attempt} 次尝试点击 Turnstile...")
-        await click_turnstile_widget(page)
+        print(f"🖱️ 第 {attempt + 1} 次 uc_gui_click_captcha...")
+        try:
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 异常: {e}")
+            # 兜底：用 xdotool 点 iframe 左侧复选框
+            try:
+                rect = sb.execute_script(
+                    """
+                (function(){
+                    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                    if (!f) {
+                        var w = document.querySelector('.cf-turnstile, [data-sitekey]');
+                        if (!w) return null;
+                        var r = w.getBoundingClientRect();
+                        return {x: r.x + 28, y: r.y + r.height/2, w: r.width, h: r.height};
+                    }
+                    var r = f.getBoundingClientRect();
+                    return {x: r.x + 28, y: r.y + r.height/2, w: r.width, h: r.height};
+                })()
+                """
+                )
+                if rect:
+                    # 屏幕坐标 = 视口 + 窗口偏移粗略估计（xvfb 下 window 通常在 0,0）
+                    x, y = int(rect["x"]) + 28, int(rect["y"]) + int(rect["h"] / 2)
+                    print(f"  兜底 xdotool 点击约 ({x},{y})")
+                    subprocess.run(
+                        ["xdotool", "mousemove", "--sync", str(x), str(y)],
+                        timeout=3,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    time.sleep(0.2)
+                    subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+            except Exception as e2:
+                print(f"  兜底点击失败: {e2}")
 
-        for _ in range(20):
-            await page.wait_for_timeout(500)
-            if await turnstile_solved(page):
-                print(f"✅ Turnstile 通过（第 {attempt} 次）")
+        for _ in range(16):
+            time.sleep(0.5)
+            if sb.execute_script(_SOLVED_JS):
+                print(f"✅ Turnstile 通过（第 {attempt + 1} 次）")
                 return True
 
-        print(f"⚠️ 第 {attempt} 次未通过")
+        print(f"⚠️ 第 {attempt + 1} 次未通过")
 
     print("❌ Turnstile 多次失败")
     return False
 
 
-# ---------- 填写表单 ----------
-async def fill_input(page: Page, selectors: list[str], value: str, label: str) -> bool:
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if await loc.count() == 0:
-                continue
-            if not await loc.is_visible(timeout=2000):
-                continue
-            await loc.click(timeout=3000)
-            await loc.fill("")
-            await loc.type(value, delay=30)
-            # React 受控组件兜底
-            await page.evaluate(
-                """([selector, val]) => {
-                    const el = document.querySelector(selector);
-                    if (!el) return;
-                    const setter = Object.getOwnPropertyDescriptor(
-                        window.HTMLInputElement.prototype, 'value'
-                    )?.set;
-                    if (setter) setter.call(el, val);
-                    else el.value = val;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }""",
-                [sel, value],
-            )
-            print(f"✅ 已填 {label}: {sel}")
-            return True
-        except Exception:
-            continue
-    print(f"❌ 找不到 {label} 输入框")
-    return False
+def login(sb) -> bool:
+    print(f"🌐 打开登录页: {BASE_URL}")
+    # UC 模式打开，带重连
+    sb.uc_open_with_reconnect(BASE_URL, reconnect_time=6)
+    time.sleep(5)
 
-
-# ---------- 登录 ----------
-async def login(page: Page) -> bool:
-    print(f"🌐 打开登录页: {BASE_URL}  (引擎: {ENGINE})")
-    await page.goto(BASE_URL, wait_until="domcontentloaded", timeout=90000)
-    await page.wait_for_timeout(4000)
-
-    # 等表单
-    for i in range(20):
-        html = (await page.content()).lower()
-        if "password" in html and ("email" in html or "username" in html):
-            print(f"✅ 登录表单出现（{i + 1}s）")
+    # 等表单（你的截图：Welcome Back + Email/Password）
+    print("⏳ 等待登录表单...")
+    form_ok = False
+    for i in range(25):
+        src = (sb.get_page_source() or "").lower()
+        if "password" in src and ("email" in src or "username" in src or "welcome"):
+            form_ok = True
+            print(f"✅ 表单出现（{i + 1}s）")
             break
-        await page.wait_for_timeout(1000)
-    else:
+        time.sleep(1)
+    if not form_ok:
         print("⚠️ 表单可能未完全加载，继续尝试...")
 
-    ok_email = await fill_input(
-        page,
-        [
-            'input[placeholder*="Email" i]',
-            'input[placeholder*="Username" i]',
-            'input[type="email"]',
-            'input[name="email"]',
-            'input[name="username"]',
-            'input[type="text"]',
-        ],
-        EMAIL,
-        "邮箱/用户名",
-    )
-    if not ok_email:
-        await shot(page, "login_no_email.png")
+    # 邮箱
+    email_selectors = [
+        'input[placeholder*="Email" i]',
+        'input[type="email"]',
+        'input[name="email"]',
+        'input[type="text"]',
+    ]
+    filled = False
+    for sel in email_selectors:
+        try:
+            if sb.is_element_visible(sel, timeout=2):
+                js_fill(sb, sel, EMAIL)
+                print(f"✅ 已填邮箱: {sel}")
+                filled = True
+                break
+        except Exception:
+            continue
+    if not filled:
+        print("❌ 找不到邮箱框")
+        sb.save_screenshot("login_no_email.png")
         return False
 
-    await page.wait_for_timeout(600)
-    ok_pwd = await fill_input(
-        page,
-        ['input[type="password"]', 'input[name="password"]'],
-        PASSWORD,
-        "密码",
-    )
-    if not ok_pwd:
-        await shot(page, "login_no_pwd.png")
+    time.sleep(0.8)
+
+    # 密码
+    try:
+        js_fill(sb, 'input[type="password"]', PASSWORD)
+        print("✅ 已填密码")
+    except Exception:
+        print("❌ 找不到密码框")
+        sb.save_screenshot("login_no_pwd.png")
         return False
 
-    await page.wait_for_timeout(1500)
+    time.sleep(2)
 
-    # Turnstile
-    has_ts = False
+    # 等 Turnstile
+    print("⏳ 等待 Turnstile...")
+    ts_found = False
     for i in range(12):
         try:
-            has_ts = await page.evaluate(
-                "() => !!document.querySelector('input[name=\"cf-turnstile-response\"]')"
-            )
+            if sb.execute_script(_EXISTS_JS):
+                ts_found = True
+                print(f"✅ 检测到 Turnstile（{i + 1}s）")
+                break
         except Exception:
-            has_ts = False
-        if has_ts:
-            print(f"✅ 检测到 Turnstile（{i + 1}s）")
-            break
-        await page.wait_for_timeout(1000)
+            pass
+        # 页面上有 "Verify you are human" 也算
+        try:
+            if "verify you are human" in (sb.get_page_source() or "").lower():
+                ts_found = True
+                print(f"✅ 页面出现 Verify you are human（{i + 1}s）")
+                break
+        except Exception:
+            pass
+        time.sleep(1)
 
-    if has_ts:
-        if not await handle_turnstile(page):
-            p = await shot(page, "login_turnstile_fail.png")
-            send_tg_photo(p, "Turnstile 失败")
+    if ts_found:
+        if not handle_turnstile(sb):
+            sb.save_screenshot("login_turnstile_fail.png")
             return False
     else:
-        print("ℹ️ 未检测到 Turnstile 节点（可能静默通过）")
+        print("ℹ️ 未检测到 Turnstile 节点")
 
-    await page.wait_for_timeout(800)
+    time.sleep(1)
 
-    # 点登录
+    # 提交：优先点 "Complete the security check"
     print("🖱️ 提交登录...")
     clicked = False
     for text in [
@@ -313,231 +276,176 @@ async def login(page: Page) -> bool:
         "Sign in",
         "Log in",
         "Login",
-        "登录",
     ]:
         try:
-            btn = page.get_by_role("button", name=text)
-            if await btn.count() > 0:
-                await btn.first.click(timeout=5000)
-                print(f"✅ 点击: {text}")
+            if sb.is_element_visible(f'button:contains("{text}")', timeout=2):
+                sb.click(f'button:contains("{text}")')
+                print(f"✅ 点击按钮: {text}")
                 clicked = True
                 break
         except Exception:
             continue
     if not clicked:
         try:
-            await page.locator('button[type="submit"]').first.click(timeout=5000)
-            clicked = True
-            print("✅ 点击 submit")
+            sb.press_keys('input[type="password"]', "\n")
+            print("⌨️ 回车提交")
         except Exception:
-            try:
-                await page.locator('input[type="password"]').press("Enter")
-                print("⌨️ 回车提交")
-            except Exception:
-                pass
+            pass
 
-    # 等待登录成功
-    print("⏳ 等待登录跳转...")
-    for _ in range(25):
-        await page.wait_for_timeout(1000)
-        url = page.url.lower()
-        content = (await page.content()).lower()
-        if any(k in content for k in ("logout", "sign out", "dashboard", "servers")):
-            if "login" not in url or SERVER_ID in content:
-                print(f"✅ 登录成功: {page.url}")
+    print("⏳ 等待登录成功...")
+    for _ in range(20):
+        time.sleep(1)
+        url = (sb.get_current_url() or "").lower()
+        src = (sb.get_page_source() or "").lower()
+        if any(k in src for k in ("logout", "sign out", "dashboard", "servers")):
+            if "login" not in url or SERVER_ID in src:
+                print(f"✅ 登录成功: {sb.get_current_url()}")
                 return True
         if "/server" in url and "login" not in url:
-            print(f"✅ 登录成功: {page.url}")
+            print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
 
-    print(f"❌ 登录失败 URL={page.url}")
-    p = await shot(page, "login_failed.png")
-    send_tg_photo(p, "登录失败")
+    print(f"❌ 登录失败: {sb.get_current_url()}")
+    sb.save_screenshot("login_failed.png")
     return False
 
 
-# ---------- 开机 / 续期 ----------
-async def check_and_power_on(page: Page) -> None:
-    print(f"\n🖥️ 进入服务器页: {SERVER_URL}")
-    await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=90000)
-    await page.wait_for_timeout(5000)
-    await shot(page, "server_page.png")
+def check_and_power_on(sb) -> None:
+    print(f"\n🖥️ 进入服务器: {SERVER_URL}")
+    sb.open(SERVER_URL)
+    time.sleep(5)
+    sb.save_screenshot("server_page.png")
 
-    content = (await page.content()).lower()
-    offline_kw = ("offline", "stopped", "powered off", "关机", "离线")
-    online_kw = ("online", "running", "active", "运行中")
+    src = (sb.get_page_source() or "").lower()
+    offline = any(k in src for k in ("offline", "stopped", "powered off", "关机", "离线"))
+    online = any(k in src for k in ("online", "running", "active", "运行中"))
+    print(f"启发式 offline={offline} online={online}")
 
-    status_text = ""
-    for sel in [
-        '[class*="status"]',
-        'span:has-text("Offline")',
-        'span:has-text("Online")',
-        'span:has-text("Stopped")',
-        'span:has-text("Running")',
-    ]:
-        try:
-            loc = page.locator(sel).first
-            if await loc.count() and await loc.is_visible(timeout=1500):
-                status_text = (await loc.inner_text()).strip()
-                if status_text:
-                    break
-        except Exception:
-            continue
-
-    is_offline = False
-    if status_text:
-        low = status_text.lower()
-        is_offline = any(k in low for k in offline_kw)
-        print(f"状态文本: {status_text}")
-    else:
-        is_offline = any(k in content for k in offline_kw) and not any(k in content for k in online_kw)
-        print(f"启发式 offline={is_offline}")
-
-    if not is_offline:
-        print("✅ 服务器看起来在线或状态未知，跳过开机")
+    if online and not offline:
+        print("✅ 看起来在线，跳过开机")
         return
+    if not offline:
+        print("ℹ️ 状态不明确，尝试找开机按钮...")
 
-    print("⚡ 检测到离线，尝试开机...")
-    for name in ["Start", "Power On", "开机", "Start Server", "Power on"]:
+    for name in ["Start", "Power On", "开机", "Start Server"]:
         try:
-            btn = page.get_by_role("button", name=name)
-            if await btn.count() == 0:
-                btn = page.locator(f'button:has-text("{name}")')
-            if await btn.count() > 0:
-                await btn.first.click(timeout=5000)
+            if sb.is_element_visible(f'button:contains("{name}")', timeout=2):
+                sb.click(f'button:contains("{name}")')
                 print(f"✅ 已点击开机: {name}")
-                await page.wait_for_timeout(8000)
-                await shot(page, "after_power_on.png")
+                time.sleep(8)
+                sb.save_screenshot("after_power_on.png")
                 send_tg("⚡", "已尝试开机", name)
                 return
         except Exception:
             continue
 
-    print("⚠️ 未找到开机按钮，请用 F12 确认选择器后改脚本")
-    p = await shot(page, "no_power_btn.png")
-    send_tg("⚠️", "离线但未找到开机按钮", "")
-    send_tg_photo(p, "未找到开机按钮")
+    print("⚠️ 未找到开机按钮（需按真实 DOM 改选择器）")
+    sb.save_screenshot("no_power_btn.png")
 
 
-async def do_renew(page: Page) -> None:
+def do_renew(sb) -> None:
     print("\n🔄 尝试续期...")
-    if SERVER_ID not in page.url:
-        await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=90000)
-        await page.wait_for_timeout(4000)
+    if SERVER_ID not in (sb.get_current_url() or ""):
+        sb.open(SERVER_URL)
+        time.sleep(4)
+    sb.save_screenshot("before_renew.png")
 
-    await shot(page, "before_renew.png")
-
-    renew_clicked = False
-    for name in ["Renew", "续期", "Extend", "Renew now", "续费"]:
+    clicked = False
+    for name in ["Renew", "续期", "Extend", "Renew now"]:
         try:
-            btn = page.get_by_role("button", name=name)
-            if await btn.count() == 0:
-                btn = page.locator(f'button:has-text("{name}"), a:has-text("{name}")')
-            if await btn.count() > 0:
-                await btn.first.scroll_into_view_if_needed()
-                await page.wait_for_timeout(400)
-                await btn.first.click(timeout=5000)
+            if sb.is_element_visible(f'button:contains("{name}")', timeout=2) or sb.is_element_visible(
+                f'a:contains("{name}")', timeout=1
+            ):
+                try:
+                    sb.click(f'button:contains("{name}")')
+                except Exception:
+                    sb.click(f'a:contains("{name}")')
                 print(f"✅ 点击续期: {name}")
-                renew_clicked = True
+                clicked = True
                 break
         except Exception:
             continue
 
-    if not renew_clicked:
-        print("⚠️ 未找到续期按钮（可能未到期或 DOM 变化）")
-        p = await shot(page, "no_renew_btn.png")
+    if not clicked:
+        print("⚠️ 未找到续期按钮（可能未到期）")
+        sb.save_screenshot("no_renew_btn.png")
         send_tg("ℹ️", "未找到续期按钮", "可能未到续期时间")
-        send_tg_photo(p, "未找到续期按钮")
         return
 
-    await page.wait_for_timeout(2500)
-
-    # 弹窗内可能再出一次 Turnstile
+    time.sleep(2)
+    # 弹窗可能再出 Turnstile
     try:
-        if await page.evaluate(
-            "() => !!document.querySelector('input[name=\"cf-turnstile-response\"]')"
-        ):
-            if not await turnstile_solved(page):
-                print("🔐 弹窗内再次处理 Turnstile...")
-                await handle_turnstile(page)
+        if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+            print("🔐 弹窗内再次处理 Turnstile...")
+            handle_turnstile(sb)
     except Exception:
         pass
 
     for name in ["Confirm", "OK", "Yes", "Renew", "确认", "确定"]:
         try:
-            btn = page.get_by_role("button", name=name)
-            if await btn.count() == 0:
-                btn = page.locator(f'.modal button:has-text("{name}"), button:has-text("{name}")')
-            if await btn.count() > 0 and await btn.first.is_visible(timeout=1500):
-                await btn.first.click(timeout=5000)
-                print(f"✅ 点击确认: {name}")
+            if sb.is_element_visible(f'button:contains("{name}")', timeout=2):
+                sb.click(f'button:contains("{name}")')
+                print(f"✅ 确认: {name}")
                 break
         except Exception:
             continue
 
-    await page.wait_for_timeout(6000)
-    p = await shot(page, "after_renew.png")
+    time.sleep(6)
+    sb.save_screenshot("after_renew.png")
     send_tg("✅", "续期操作已执行", f"服务器 {SERVER_ID}")
-    send_tg_photo(p, "续期后截图")
 
 
-# ---------- 主流程 ----------
-async def main() -> None:
-    print("#" * 32)
-    print("  Host-Ship Auto Renew")
-    print(f"  engine={ENGINE}")
-    print("#" * 32)
+def main() -> None:
+    print("#" * 36)
+    print("  Host-Ship Auto Renew (SeleniumBase UC)")
+    print("#" * 36)
 
     if not EMAIL or not PASSWORD:
-        print("❌ 请设置环境变量 EMAIL / PASSWORD")
-        send_tg("❌", "缺少账号配置", "")
+        print("❌ 请设置 EMAIL / PASSWORD")
         raise SystemExit(1)
 
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
-    proxy = None
-    if IS_PROXY and PROXY_SERVER:
-        proxy = {"server": PROXY_SERVER}
-        print(f"🔗 代理: {PROXY_SERVER}")
+    proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
+    if proxy:
+        print(f"🔗 代理: {proxy}")
     else:
-        print("🌐 直连（过 CF 失败时建议配住宅代理）")
+        print("🌐 直连（过盾失败时强烈建议住宅代理）")
 
-    async with async_playwright() as p:
-        # 持久化上下文 + 有头模式（过 Turnstile 关键）
-        context: BrowserContext = await p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=False,
-            no_viewport=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-            proxy=proxy,
-            locale="en-US",
-            ignore_https_errors=True,
-        )
-        page = context.pages[0] if context.pages else await context.new_page()
-
+    # UC 模式：有头 + 反检测；GitHub 上必须 xvfb-run
+    with SB(
+        uc=True,
+        test=True,
+        headed=True,
+        headless=False,
+        proxy=proxy,
+        locale_code="en",
+    ) as sb:
         try:
             try:
-                await page.goto("https://api.ip.sb/ip", timeout=20000)
-                ip = (await page.inner_text("body")).strip()
-                print(f"📍 出口 IP: {ip}")
+                sb.open("https://api.ip.sb/ip")
+                time.sleep(2)
+                print(f"📍 出口 IP: {(sb.get_page_source() or '')[:80].strip()}")
             except Exception:
                 pass
 
-            if not await login(page):
-                print("\n❌ 登录失败，终止")
+            if not login(sb):
+                print("\n❌ 登录失败")
                 send_tg("❌", "登录失败", "")
                 raise SystemExit(1)
 
-            await check_and_power_on(page)
-            await do_renew(page)
+            check_and_power_on(sb)
+            do_renew(sb)
             print("\n✅ 流程结束")
-        finally:
-            await context.close()
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"\n❌ 异常: {e}")
+            try:
+                sb.save_screenshot("error.png")
+            except Exception:
+                pass
+            send_tg("❌", "脚本异常", str(e)[:200])
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
