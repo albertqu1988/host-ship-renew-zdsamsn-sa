@@ -1,0 +1,28 @@
+name: 🚀 Host-Ship API 续期
+
+on:
+  schedule:
+    - cron: '0 1 */3 * *'
+  workflow_dispatch: {}
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装依赖
+        run: pip install requests
+      - name: 调用续期接口
+        env:
+          RENEW_URL: ${{ secrets.RENEW_URL }}
+          SERVER_ID: ${{ secrets.SERVER_ID }}
+          SESSION_COOKIE: ${{ secrets.SESSION_COOKIE }}
+          AUTH_HEADER: ${{ secrets.AUTH_HEADER }}
+          RENEW_METHOD: ${{ secrets.RENEW_METHOD }}
+          RENEW_BODY: ${{ secrets.RENEW_BODY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python3 renew.py
