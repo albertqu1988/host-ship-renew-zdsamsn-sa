@@ -2,7 +2,8 @@ name: Host-Ship Auto Renew
 
 on:
   schedule:
-    - cron: '30 14 */2 * *'
+    # 免费机约 14 天上限；可每天跑，顶满时会自动跳过
+    - cron: '0 10 * * *'
   workflow_dispatch:
 
 jobs:
