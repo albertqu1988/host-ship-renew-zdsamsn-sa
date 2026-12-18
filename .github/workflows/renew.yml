@@ -2,7 +2,7 @@ name: Host-Ship Auto Renew
 
 on:
   schedule:
-    - cron: '30 14 */2 * *'
+    - cron: '30 14 */2 * *'   # 按到期节奏改
   workflow_dispatch:
 
 jobs:
